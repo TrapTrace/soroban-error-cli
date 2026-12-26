@@ -78,62 +78,96 @@ def test_tui_render_box():
 
 # --- BatchInspector Tests ---
 
-def test_batch_inspector_hashes():
+def _rpc_for(tx_by_hash):
+    """RPC client whose get_transaction returns canned replies in the real RPC shape."""
     client = SorobanRpcClient("testnet")
+    client.get_transaction = lambda h: tx_by_hash[h]
+    return client
+
+
+def test_batch_inspector_hashes_uses_real_inspector_output():
+    ok, bad = "a" * 64, "b" * 64
+    client = _rpc_for({
+        ok: {"status": "SUCCESS", "ledger": 10},
+        bad: {"status": "FAILED", "ledger": 11},
+    })
     inspector = BatchInspector(rpc_client=client)
 
-    # Mock inspector.inspect output
-    mock_success = {
-        "tx_hash": "a"*64,
-        "is_successful": True,
-        "resource_metrics": {"cpu_instructions": 5_000_000, "memory_bytes": 102400},
-        "diagnostics": {"matched": False}
-    }
-    mock_fail = {
-        "tx_hash": "b"*64,
-        "is_successful": False,
-        "resource_metrics": {"cpu_instructions": 2_000_000, "memory_bytes": 51200},
-        "diagnostics": {"matched": True, "entry_id": "arith-error", "category": "host-error", "error_code": "HostError::ArithDomain"}
-    }
+    # Let the real TransactionInspector run; only give the failed tx a trace and a catalog match.
+    real_inspect = inspector.inspector.inspect
 
-    with patch.object(inspector.inspector, "inspect", side_effect=[mock_success, mock_fail]):
-        report = inspector.inspect_hashes(["a"*64, "b"*64], delay_between_requests=0)
+    def inspect(h):
+        report = real_inspect(h)
+        if h == ok:
+            report["trace_summary"] = {"metrics": {"cpu_insns": 5_000_000, "mem_bytes": 102400}}
+        else:
+            report["trace_summary"] = {"metrics": {"cpu_insns": 2_000_000, "mem_bytes": 51200}}
+            report["matched_catalog_entries"] = [
+                {"id": "arith-error", "category": "host-error", "error_code": "HostError::ArithDomain"}
+            ]
+        return report
 
-        s = report["summary"]
-        assert s["total_inspected"] == 2
-        assert s["successful_transactions"] == 1
-        assert s["failed_transactions"] == 1
-        assert s["failure_rate_percent"] == 50.0
-        assert s["average_cpu_instructions"] == 3_500_000
-        assert "host-error" in report["category_breakdown"]
-        assert len(report["top_matched_catalog_entries"]) == 1
-        assert report["top_matched_catalog_entries"][0][0] == "arith-error"
+    with patch.object(inspector.inspector, "inspect", side_effect=inspect):
+        report = inspector.inspect_hashes([ok, bad], delay_between_requests=0)
 
-        term_out = render_batch_report_terminal(report)
-        assert "Multi-Transaction Batch Inspection" in term_out
-        assert "arith-error" in term_out
+    s = report["summary"]
+    assert s["total_inspected"] == 2
+    assert s["successful_transactions"] == 1
+    assert s["failed_transactions"] == 1
+    assert s["failure_rate_percent"] == 50.0
+    assert s["average_cpu_instructions"] == 3_500_000
+    assert s["average_memory_bytes"] == 76800
+    assert report["category_breakdown"] == {"host-error": 1}
+    assert report["error_code_breakdown"] == {"HostError::ArithDomain": 1}
+    assert report["top_matched_catalog_entries"] == [("arith-error", 1)]
 
-        md_out = render_batch_report_markdown(report)
-        assert "Multi-Transaction Diagnostic Report" in md_out
-        assert "`arith-error`" in md_out
+    term_out = render_batch_report_terminal(report)
+    assert "Multi-Transaction Batch Inspection" in term_out
+    assert "[SUCCESS]" in term_out and "[FAILED]" in term_out
+    assert "arith-error" in term_out
+
+    md_out = render_batch_report_markdown(report)
+    assert "Multi-Transaction Diagnostic Report" in md_out
+    assert "`arith-error`" in md_out
+    assert "✅ SUCCESS" in md_out and "❌ FAILED" in md_out
+    assert "5,000,000" in md_out
+
+
+def test_batch_inspector_counts_successful_rpc_replies_as_successful():
+    h1, h2 = "1" * 64, "2" * 64
+    client = _rpc_for({h1: {"status": "SUCCESS"}, h2: {"status": "SUCCESS"}})
+    report = BatchInspector(rpc_client=client).inspect_hashes([h1, h2], delay_between_requests=0)
+    s = report["summary"]
+    assert (s["successful_transactions"], s["failed_transactions"]) == (2, 0)
+    assert s["failure_rate_percent"] == 0.0
+
+
+def test_batch_inspector_not_found_and_rpc_error_count_as_failed():
+    from traptrace_cli.rpc_client import SorobanRpcError
+    client = SorobanRpcClient("testnet")
+
+    def get_tx(h):
+        if h == "e" * 64:
+            raise SorobanRpcError("boom")
+        return {"status": "NOT_FOUND"}
+
+    client.get_transaction = get_tx
+    report = BatchInspector(rpc_client=client).inspect_hashes(["f" * 64, "e" * 64], delay_between_requests=0)
+    s = report["summary"]
+    assert (s["successful_transactions"], s["failed_transactions"]) == (0, 2)
+
 
 def test_batch_inspector_file_load(tmp_path):
-    client = SorobanRpcClient("testnet")
+    h = "c" * 64
+    client = _rpc_for({h: {"status": "SUCCESS"}})
     inspector = BatchInspector(rpc_client=client)
 
     test_file = tmp_path / "txs.json"
-    test_file.write_text(json.dumps(["c"*64, "d"*64]))
+    test_file.write_text(json.dumps([h, "d" * 64]))
 
-    mock_resp = {
-        "tx_hash": "c"*64,
-        "is_successful": True,
-        "resource_metrics": {},
-        "diagnostics": {}
-    }
-
-    with patch.object(inspector.inspector, "inspect", return_value=mock_resp):
-        report = inspector.inspect_file(str(test_file), max_limit=1)
-        assert report["summary"]["total_inspected"] == 1
+    report = inspector.inspect_file(str(test_file), max_limit=1)
+    assert report["summary"]["total_inspected"] == 1
+    assert report["summary"]["successful_transactions"] == 1
 
 # --- AuthChecker Tests ---
 

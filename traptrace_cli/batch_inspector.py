@@ -15,6 +15,32 @@ from traptrace_cli.tui import (
     render_meter_bar, render_box
 )
 
+def _number(value: Any) -> int:
+    """Return value as a non-negative int, or 0 when it is missing or not numeric."""
+    if isinstance(value, bool):
+        return 0
+    try:
+        return max(int(value), 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _report_metrics(report: Dict[str, Any]) -> Dict[str, int]:
+    """Read CPU and memory from the keys TransactionInspector.inspect() produces."""
+    trace = report.get("trace_summary") or {}
+    metrics = trace.get("metrics") or {}
+    diagnosis = report.get("diagnosis") or {}
+    cpu = _number(metrics.get("cpu_insns") or diagnosis.get("cpu_instructions"))
+    mem = _number(metrics.get("mem_bytes") or diagnosis.get("mem_bytes"))
+    return {"cpu_instructions": cpu, "memory_bytes": mem}
+
+
+def _top_catalog_match(report: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """First catalog entry matched to a failed transaction, or None."""
+    matches = report.get("matched_catalog_entries") or []
+    return matches[0] if matches else None
+
+
 class BatchInspector:
     """Inspector engine for analyzing multiple transactions in batch."""
 
@@ -71,14 +97,14 @@ class BatchInspector:
             report = self.inspector.inspect(h_clean)
             results.append(report)
             
-            is_success = report.get("is_successful", False)
+            is_success = report.get("is_success", False)
             if is_success:
                 success_count += 1
             else:
                 failed_count += 1
                 
             # Collect metrics
-            metrics = report.get("resource_metrics", {})
+            metrics = _report_metrics(report)
             cpu = metrics.get("cpu_instructions", 0)
             mem = metrics.get("memory_bytes", 0)
             if cpu > 0 or mem > 0:
@@ -87,11 +113,11 @@ class BatchInspector:
                 measured_tx_count += 1
                 
             # Failure categorization
-            diag = report.get("diagnostics", {})
-            if diag and diag.get("matched"):
-                entry_id = diag.get("entry_id")
-                cat = diag.get("category", "unknown")
-                code = diag.get("error_code", "UNKNOWN")
+            match = _top_catalog_match(report)
+            if match:
+                entry_id = match.get("id", "unknown")
+                cat = match.get("category", "unknown")
+                code = match.get("error_code", "UNKNOWN")
                 
                 catalog_matches[entry_id] = catalog_matches.get(entry_id, 0) + 1
                 category_counts[cat] = category_counts.get(cat, 0) + 1
@@ -164,9 +190,9 @@ def render_batch_report_terminal(batch_data: Dict[str, Any]) -> str:
     txs = batch_data.get("transactions", [])
     lines.append(f"{BOLD}📋 Transaction Execution Breakdown (First 10):{RESET}")
     for idx, tx in enumerate(txs[:10], 1):
-        status_tag = f"{GREEN}[SUCCESS]{RESET}" if tx.get("is_successful") else f"{RED}[FAILED]{RESET}"
-        diag = tx.get("diagnostics", {})
-        root_cause = diag.get("entry_id", "Unknown") if diag.get("matched") else "N/A"
+        status_tag = f"{GREEN}[SUCCESS]{RESET}" if tx.get("is_success") else f"{RED}[FAILED]{RESET}"
+        match = _top_catalog_match(tx)
+        root_cause = match.get("id", "Unknown") if match else "N/A"
         tx_short = tx.get("tx_hash", "")[:12] + "..." + tx.get("tx_hash", "")[-6:] if len(tx.get("tx_hash", "")) > 18 else tx.get("tx_hash")
         lines.append(f"  {idx:2d}. {tx_short} | Status: {status_tag} | Root Cause: {root_cause}")
         
@@ -225,10 +251,10 @@ def render_batch_report_markdown(batch_data: Dict[str, Any]) -> str:
     ])
     
     for idx, tx in enumerate(batch_data.get("transactions", []), 1):
-        status = "✅ SUCCESS" if tx.get("is_successful") else "❌ FAILED"
-        diag = tx.get("diagnostics", {})
-        cause = diag.get("entry_id", "-") if diag.get("matched") else "-"
-        cpu = tx.get("resource_metrics", {}).get("cpu_instructions", 0)
+        status = "✅ SUCCESS" if tx.get("is_success") else "❌ FAILED"
+        match = _top_catalog_match(tx)
+        cause = match.get("id", "-") if match else "-"
+        cpu = _report_metrics(tx)["cpu_instructions"]
         h = tx.get("tx_hash", "")
         short_h = f"`{h[:8]}...{h[-6:]}`" if len(h) > 16 else f"`{h}`"
         md.append(f"| {idx} | {short_h} | {status} | {cause} | {cpu:,} |")
