@@ -63,6 +63,25 @@ CONTRACT_EVENT_TYPE_NAMES = {
     CONTRACT_EVENT_TYPE_DIAGNOSTIC: "DIAGNOSTIC"
 }
 
+STRKEY_VERSION_ACCOUNT = 6 << 3   # "G..."
+STRKEY_VERSION_CONTRACT = 2 << 3  # "C..."
+
+
+def _crc16_xmodem(data: bytes) -> int:
+    crc = 0
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return crc
+
+
+def encode_strkey(version_byte: int, payload: bytes) -> str:
+    """Encodes a 32-byte payload as a Stellar strkey (G... account, C... contract)."""
+    body = bytes([version_byte]) + payload
+    return base64.b32encode(body + struct.pack("<H", _crc16_xmodem(body))).decode("ascii")
+
+
 class XdrReader:
     """Stream reader for binary XDR decoding."""
     def __init__(self, data: bytes):
@@ -190,12 +209,13 @@ def decode_scval(reader: XdrReader, depth: int = 0) -> Any:
         return res
     elif val_type == SCV_ADDRESS:
         addr_type = reader.read_int()
-        if addr_type == 0:  # Account
-            raw = reader.read_opaque(32)
-            return f"G{raw.hex()[:10]}..."
+        if addr_type == 0:  # Account: PublicKeyType (4 bytes), then the 32-byte key
+            key_type = reader.read_int()
+            if key_type != 0:  # only PUBLIC_KEY_TYPE_ED25519 exists
+                return f"<Account key type={key_type}>"
+            return encode_strkey(STRKEY_VERSION_ACCOUNT, reader.read_opaque(32))
         elif addr_type == 1:  # Contract
-            raw = reader.read_opaque(32)
-            return f"C{raw.hex()[:10]}..."
+            return encode_strkey(STRKEY_VERSION_CONTRACT, reader.read_opaque(32))
         return f"<Address type={addr_type}>"
     else:
         return f"<SCVal type={val_type}>"
@@ -222,7 +242,7 @@ def decode_diagnostic_event(b64_xdr: str) -> Dict[str, Any]:
         has_contract_id = reader.read_bool()
         contract_id = None
         if has_contract_id:
-            contract_id = f"C{reader.read_opaque(32).hex()}"
+            contract_id = encode_strkey(STRKEY_VERSION_CONTRACT, reader.read_opaque(32))
         
         event_type = reader.read_int()
         event_type_name = CONTRACT_EVENT_TYPE_NAMES.get(event_type, f"TYPE_{event_type}")
